@@ -4,6 +4,9 @@ from .errors import StoneError, StoneRuntimeError, StoneSyntaxError
 from .interpreter import Interpreter
 from .lexer import Lexer
 from .parser import Parser
+from .revisers import install_all as _install_revisers
+
+_install_revisers()
 
 
 def run(source: str, output=print) -> None:

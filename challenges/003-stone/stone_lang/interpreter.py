@@ -1,26 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
-from .ast_nodes import (
-    Assign,
-    Binary,
-    BlockStmt,
-    Call,
-    Expr,
-    ExpressionStmt,
-    FunctionStmt,
-    IfStmt,
-    LetStmt,
-    Literal,
-    Logical,
-    ReturnStmt,
-    Stmt,
-    Unary,
-    Variable,
-    WhileStmt,
-)
+from .ast_nodes import FunctionStmt, Stmt
 from .errors import StoneRuntimeError, Token
 
 
@@ -50,6 +33,12 @@ class Environment:
 
 
 @dataclass
+class ReturnSignal(Exception):
+    value: object
+    keyword: Token
+
+
+@dataclass
 class StoneFunction:
     declaration: FunctionStmt
     closure: Environment
@@ -59,13 +48,14 @@ class StoneFunction:
         for parameter, argument in zip(self.declaration.parameters, arguments):
             environment.define(parameter.lexeme, argument)
         try:
-            interpreter._execute_block(self.declaration.body.statements, environment)
-        except _ReturnSignal as returned:
+            interpreter.execute_block(self.declaration.body.statements, environment)
+        except ReturnSignal as returned:
             return returned.value
         return None
 
     def arity(self) -> int:
-        return len(self.declaration.parameters)
+        cached_arity = getattr(self.declaration, "_arity", None)
+        return len(self.declaration.parameters) if cached_arity is None else cached_arity
 
 
 @dataclass
@@ -82,107 +72,38 @@ class NativeFunction:
         return self.argument_count
 
 
-@dataclass
-class _ReturnSignal(Exception):
-    value: object
-    keyword: Token
-
-
 class Interpreter:
     def __init__(self, output: Callable[[str], None] = print) -> None:
         self.globals = Environment()
         self.environment = self.globals
-        self.globals.define("print", NativeFunction("print", 1, self._print))
         self.output = output
+        self.globals.define("print", NativeFunction("print", 1, self._print))
 
     def interpret(self, statements: list[Stmt]) -> None:
         try:
             for statement in statements:
-                self._execute(statement)
-        except _ReturnSignal as returned:
+                statement.execute(self)
+        except ReturnSignal as returned:
             raise StoneRuntimeError(
                 "cannot return from top-level code", returned.keyword
             ) from None
 
-    def _execute(self, statement: Stmt) -> None:
-        if isinstance(statement, ExpressionStmt):
-            self._evaluate(statement.expression)
-        elif isinstance(statement, LetStmt):
-            value = self._evaluate(statement.initializer)
-            self.environment.define(statement.name.lexeme, value)
-        elif isinstance(statement, BlockStmt):
-            self._execute_block(statement.statements, Environment(self.environment))
-        elif isinstance(statement, IfStmt):
-            if self._is_truthy(self._evaluate(statement.condition)):
-                self._execute(statement.then_branch)
-            elif statement.else_branch is not None:
-                self._execute(statement.else_branch)
-        elif isinstance(statement, WhileStmt):
-            while self._is_truthy(self._evaluate(statement.condition)):
-                self._execute(statement.body)
-        elif isinstance(statement, FunctionStmt):
-            self.environment.define(
-                statement.name.lexeme, StoneFunction(statement, self.environment)
-            )
-        elif isinstance(statement, ReturnStmt):
-            value = None if statement.value is None else self._evaluate(statement.value)
-            raise _ReturnSignal(value, statement.keyword)
-        else:
-            raise AssertionError(f"unhandled statement: {type(statement).__name__}")
-
-    def _execute_block(self, statements: list[Stmt], environment: Environment) -> None:
+    def execute_block(self, statements: list[Stmt], environment: Environment) -> None:
         previous = self.environment
         try:
             self.environment = environment
             for statement in statements:
-                self._execute(statement)
+                statement.execute(self)
         finally:
             self.environment = previous
 
-    def _evaluate(self, expression: Expr) -> object:
-        if isinstance(expression, Literal):
-            return expression.value
-        if isinstance(expression, Variable):
-            return self.environment.get(expression.name, expression.token)
-        if isinstance(expression, Assign):
-            value = self._evaluate(expression.value)
-            self.environment.assign(expression.name, value, expression.token)
-            return value
-        if isinstance(expression, Unary):
-            right = self._evaluate(expression.right)
-            if expression.operator.kind == "MINUS":
-                return -self._require_number(right, expression.operator)
-            if expression.operator.kind in ("BANG", "NOT"):
-                return not self._is_truthy(right)
-        if isinstance(expression, Logical):
-            left = self._evaluate(expression.left)
-            if expression.operator.kind == "OR":
-                return left if self._is_truthy(left) else self._evaluate(expression.right)
-            return self._evaluate(expression.right) if self._is_truthy(left) else left
-        if isinstance(expression, Binary):
-            left = self._evaluate(expression.left)
-            right = self._evaluate(expression.right)
-            return self._evaluate_binary(expression.operator, left, right)
-        if isinstance(expression, Call):
-            callee = self._evaluate(expression.callee)
-            arguments = [self._evaluate(argument) for argument in expression.arguments]
-            if not isinstance(callee, (StoneFunction, NativeFunction)):
-                raise StoneRuntimeError("can only call functions", expression.closing_paren)
-            if len(arguments) != callee.arity():
-                raise StoneRuntimeError(
-                    f"expected {callee.arity()} arguments but got {len(arguments)}",
-                    expression.closing_paren,
-                )
-            return callee.call(self, arguments)
-        raise AssertionError(f"unhandled expression: {type(expression).__name__}")
-
-    def _evaluate_binary(self, operator: Token, left: object, right: object) -> object:
+    def apply_binary_base(
+        self, left: object, right: object, operator: Token
+    ) -> object:
         kind = operator.kind
-        if kind == "PLUS" and isinstance(left, str) and isinstance(right, str):
-            return left + right
         if kind in ("PLUS", "MINUS", "STAR", "SLASH", "PERCENT"):
-            left_number = self._require_number(left, operator)
-            right_number = self._require_number(right, operator)
+            left_number = self.require_number(left, operator)
+            right_number = self.require_number(right, operator)
             if kind == "PLUS":
                 return left_number + right_number
             if kind == "MINUS":
@@ -195,8 +116,8 @@ class Interpreter:
                 return left_number / right_number
             return left_number % right_number
         if kind in ("GREATER", "GREATER_EQUAL", "LESS", "LESS_EQUAL"):
-            left_number = self._require_number(left, operator)
-            right_number = self._require_number(right, operator)
+            left_number = self.require_number(left, operator)
+            right_number = self.require_number(right, operator)
             if kind == "GREATER":
                 return left_number > right_number
             if kind == "GREATER_EQUAL":
@@ -211,13 +132,13 @@ class Interpreter:
         raise StoneRuntimeError(f"unsupported operator '{operator.lexeme}'", operator)
 
     @staticmethod
-    def _require_number(value: object, token: Token) -> int | float:
+    def require_number(value: object, token: Token) -> int | float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise StoneRuntimeError("operand must be a number", token)
         return value
 
     @staticmethod
-    def _is_truthy(value: object) -> bool:
+    def is_truthy(value: object) -> bool:
         if value is None or value is False:
             return False
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -227,11 +148,11 @@ class Interpreter:
         return True
 
     def _print(self, arguments: list[object]) -> object:
-        self.output(self._stringify(arguments[0]))
+        self.output(self.stringify(arguments[0]))
         return None
 
     @staticmethod
-    def _stringify(value: object) -> str:
+    def stringify(value: object) -> str:
         if value is True:
             return "true"
         if value is False:

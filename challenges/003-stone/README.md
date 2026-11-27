@@ -15,6 +15,12 @@ Python 3で実装した、Stone風の小さなスクリプト言語インタプ�
 
 クラス、オブジェクト、配列、モジュール読み込み、静的型検査は対象外です。
 
+## GluonJ風の段階的拡張
+
+ASTノードはデータだけを持ち、`stone_lang/revisers/` の各モジュールが実行時に `eval` / `execute` メソッドを追加します。`strings.py` は `Binary.apply` を差し替え、文字列の `+` を処理した後、対応しない演算を前段の実装へ委譲します。`functions.py` は `FunctionStmt` に関数の引数個数を保持する `_arity` フィールドを追加します。これはGluonJのreviserと`super`連鎖をPythonのクラスモンキーパッチで模したものです。
+
+適用順は `revisers/__init__.py` に明示しています。`ReviserRegistry` は `requires` 相当の依存を確認し、未適用の機能を前提とするreviserを拒否します。Pythonのクラス変更はプロセス内でグローバルに有効になるため、GluonJの型検査やweavingと同一の仕組みではありません。
+
 ## 構文の概要
 
 文はセミコロンで終えます。ブロックは `{}` で囲みます。
@@ -51,4 +57,5 @@ python3 challenges/003-stone/main.py challenges/003-stone/examples/factorial.sto
 - `stone_lang/parser.py`: 再帰下降構文解析
 - `stone_lang/ast_nodes.py`: ASTノード
 - `stone_lang/interpreter.py`: 環境管理とAST評価
+- `stone_lang/revisers/`: ASTメソッドの追加・差し替えと適用順
 - `examples/`: 実行サンプル
